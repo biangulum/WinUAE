@@ -81,7 +81,7 @@ int log_filesys = 0;
 #define TRACEI(x) if (log_filesys > 0) { write_log x; }
 #define TRACE2(x) if (log_filesys >= 2) { write_log x; }
 #define TRACE3(x) if (log_filesys >= 3) { write_log x; }
-#define TRACE_RECORD(x) if (log_filesys >= 0) { write_log x; }
+#define TRACE_RECORD(x) if (log_filesys > 0) { write_log x; }
 #define DUMPLOCK(c,u,x) dumplock(c,u,x)
 #else
 #define TRACE(x)
@@ -187,6 +187,8 @@ static uaecptr ROM_filesys_hack_remove;
 static smp_comm_pipe shellexecute_pipe;
 static uae_u32 segtrack_mode = 0;
 static bool gayle_ide_in_use;
+static uaecptr sysbase;
+static uae_u64 uniq_counter;
 
 #define FS_STARTUP 0
 #define FS_GO_DOWN 1
@@ -310,6 +312,15 @@ static struct uaedev_mount_info mountinfo;
 #define EXCLUSIVE_LOCK	-1  /* No other access allowed  */
 #define ACCESS_WRITE	-1  /* Synonym */
 
+#define NOTIFY_CLASS	0x40000000
+#define NOTIFY_CODE	0x1234
+
+#define NRF_SEND_MESSAGE 1
+#define NRF_SEND_SIGNAL 2
+#define NRF_WAIT_REPLY 8
+#define NRF_NOTIFY_INITIAL 16
+#define NRF_MAGIC (1 << 31)
+
 /* packet types */
 #define ACTION_CURRENT_VOLUME	 7
 #define ACTION_LOCATE_OBJECT	 8
@@ -413,9 +424,9 @@ struct lockrecord
 	uae_u64 pos;
 	uae_u64 len;
 	uae_u32 mode;
-	uae_u32 timeout;
+	uae_s32 timeout;
 	uae_u32 msg;
-	bool replied;
+	uae_u64 uniq;
 };
 
 typedef struct key {
@@ -434,6 +445,7 @@ typedef struct notify {
 	uaecptr notifyrequest;
 	TCHAR *fullname;
 	TCHAR *partname;
+	void *unit;
 } Notify;
 
 typedef struct exallkey {
@@ -3227,7 +3239,7 @@ static uae_u32 notifyhash (const TCHAR *s)
 
 static Notify *new_notify (Unit *unit, TCHAR *name)
 {
-	Notify *n = xmalloc (Notify, 1);
+	Notify *n = xcalloc(Notify, 1);
 	uae_u32 hash = notifyhash (name);
 	n->next = unit->notifyhash[hash];
 	unit->notifyhash[hash] = n;
@@ -3235,16 +3247,24 @@ static Notify *new_notify (Unit *unit, TCHAR *name)
 	return n;
 }
 
-#if 0
-static void free_notify_item (Notify *n)
+static uae_u32 check_notify(TrapContext *ctx)
 {
-	xfree (n->fullname);
-	xfree (n->partname);
-	xfree (n);
+	uaecptr nr = trap_get_areg(ctx, 1);
+	uaecptr unitport = trap_get_areg(ctx, 5);
+	Unit *unit = find_unit(unitport);
+	if (unit) {
+		for (int hash = 0; hash < NOTIFY_HASH_SIZE; hash++) {
+			for (Notify *n = unit->notifyhash[hash]; n; n = n->next) {
+				if (n->notifyrequest == nr) {
+					return 1;
+				}
+			}
+		}
+	}
+	return 0;
 }
-#endif
 
-static void free_notify (Unit *unit, int hash, Notify *n)
+static void free_notify(TrapContext *ctx, Unit *unit, int hash, Notify *n)
 {
 	Notify *n1, *prev = 0;
 	for (n1 = unit->notifyhash[hash]; n1; n1 = n1->next) {
@@ -3256,6 +3276,28 @@ static void free_notify (Unit *unit, int hash, Notify *n)
 			break;
 		}
 		prev = n1;
+	}
+	// Remove any non-replied messages
+	uaecptr nr = n->notifyrequest;
+	uae_u32 flags = trap_get_long(ctx, nr + 12);
+	if (flags & NRF_MAGIC) {
+		flags &= ~NRF_MAGIC;
+		trap_put_long(ctx, nr + 12, flags);
+	}
+	uaecptr port = trap_get_long(ctx, nr + 16);
+	if ((flags & NRF_SEND_MESSAGE) && port) {
+		uaecptr msg = port + 20;
+		while(msg) {
+			msg = trap_get_long(ctx, msg + 0);
+			uaecptr nreq = trap_get_long(ctx, msg + 26);
+			uaecptr next = trap_get_long(ctx, msg + 0);
+			if (nreq == nr) {
+				// found something to remove, do it in UAE boot ROM.
+				uae_NotificationRemove(nr);
+				break;
+			}
+			msg = next;
+		}
 	}
 }
 
@@ -3817,25 +3859,21 @@ static uaecptr make_lock(TrapContext *ctx, Unit *unit, uae_u32 uniq, uae_u32 mod
 	return lock;
 }
 
-#define NOTIFY_CLASS	0x40000000
-#define NOTIFY_CODE	0x1234
-
-#define NRF_SEND_MESSAGE 1
-#define NRF_SEND_SIGNAL 2
-#define NRF_WAIT_REPLY 8
-#define NRF_NOTIFY_INITIAL 16
-#define NRF_MAGIC (1 << 31)
-
-static void notify_send(TrapContext *ctx, Unit *unit, Notify *n)
+void notify_send(TrapContext *ctx, Notify *n)
 {
 	uaecptr nr = n->notifyrequest;
 	int flags = trap_get_long(ctx, nr + 12);
+	int cnt = trap_get_long(ctx, nr + 40);
+	Unit *unit = (Unit*)n->unit;
+
+	if (cnt && (flags & NRF_WAIT_REPLY)) {
+		trap_put_long(ctx, nr + 12, flags | NRF_MAGIC);
+		return;
+	}
 
 	if (flags & NRF_SEND_MESSAGE) {
 		if (!(flags & NRF_WAIT_REPLY) || ((flags & NRF_WAIT_REPLY) && !(flags & NRF_MAGIC))) {
-			uae_NotificationHack (unit->port, nr);
-		} else if (flags & NRF_WAIT_REPLY) {
-			trap_put_long(ctx, nr + 12, trap_get_long(ctx, nr + 12) | NRF_MAGIC);
+			uae_NotificationSend (unit->port, nr);
 		}
 	} else if (flags & NRF_SEND_SIGNAL) {
 		uae_Signal (trap_get_long(ctx, nr + 16), 1 << trap_get_byte(ctx, nr + 20));
@@ -3852,7 +3890,7 @@ static void notify_check(TrapContext *ctx, Unit *unit, a_inode *a)
 			int err;
 			a_inode *a2 = find_aino(ctx, unit, 0, n->fullname, &err);
 			if (err == 0 && a == a2)
-				notify_send(ctx, unit, n);
+				notify_send(ctx, n);
 		}
 	}
 	if (a->parent) {
@@ -3863,7 +3901,7 @@ static void notify_check(TrapContext *ctx, Unit *unit, a_inode *a)
 				int err;
 				a_inode *a2 = find_aino(ctx, unit, 0, n->fullname, &err);
 				if (err == 0 && a->parent == a2)
-					notify_send(ctx, unit, n);
+					notify_send(ctx, n);
 			}
 		}
 	}
@@ -3876,30 +3914,31 @@ static void action_add_notify(TrapContext *ctx, Unit *unit, dpacket *packet)
 	Notify *n;
 	TCHAR *name, *p, *partname;
 
-	TRACE((_T("ACTION_ADD_NOTIFY\n")));
-
-	name = char1(ctx, trap_get_long(ctx, nr + 4));
 	flags = trap_get_long(ctx, nr + 12);
 
-	if (!(flags & (NRF_SEND_MESSAGE | NRF_SEND_SIGNAL))) {
+	TRACE((_T("ACTION_ADD_NOTIFY %08x %08x\n"), nr, flags));
+
+	if (!(flags & (NRF_SEND_MESSAGE | NRF_SEND_SIGNAL)) || ((flags & (NRF_SEND_MESSAGE | NRF_SEND_SIGNAL)) == (NRF_SEND_MESSAGE | NRF_SEND_SIGNAL))) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_BAD_NUMBER);
 		return;
 	}
 
+	name = char1(ctx, trap_get_long(ctx, nr + 4));
 #if 0
+	uaecptr aname = trap_get_long(ctx, nr + 0);
+	TCHAR *wname = char1(ctx, aname);
 	write_log (_T("Notify:\n"));
-	write_log (_T("nr_Name '%s'\n"), char1 (trap_get_long(ctx, nr + 0)));
+	write_log (_T("nr_Name '%s'\n"), wname);
 	write_log (_T("nr_FullName '%s'\n"), name);
-	write_log (_T("nr_UserData %08X\n"), trap_get_long(ctx, nr + 8));
-	write_log (_T("nr_Flags %08X\n"), flags);
+	write_log (_T("nr_UserData %08x\n"), trap_get_long(ctx, nr + 8));
+	write_log (_T("nr_Flags %08x\n"), flags);
 	if (flags & NRF_SEND_MESSAGE) {
-		write_log (_T("Message NotifyRequest, port = %08X\n"), trap_get_long(ctx, nr + 16));
+		write_log (_T("Message NotifyRequest, port = %08x\n"), trap_get_long(ctx, nr + 16));
 	} else if (flags & NRF_SEND_SIGNAL) {
-		write_log (_T("Signal NotifyRequest, Task = %08X signal = %d\n"), trap_get_long(ctx, nr + 16), trap_get_long(ctx, nr + 20));
-	} else {
-		write_log (_T("corrupt NotifyRequest\n"));
+		write_log (_T("Signal NotifyRequest, Task = %08x signal = %d (%08x)\n"), trap_get_long(ctx, nr + 16), trap_get_byte(ctx, nr + 20), 1 << trap_get_byte(ctx, nr + 20));
 	}
+	xfree(wname);
 #endif
 
 	p = name + uaetcslen (name) - 1;
@@ -3913,28 +3952,30 @@ static void action_add_notify(TrapContext *ctx, Unit *unit, dpacket *packet)
 	n = new_notify (unit, partname);
 	n->notifyrequest = nr;
 	n->fullname = name;
+	n->unit = unit;
 	if (flags & NRF_NOTIFY_INITIAL) {
 		int err;
 		a_inode *a = find_aino(ctx, unit, 0, n->fullname, &err);
 		if (err == 0)
-			notify_send(ctx, unit, n);
+			notify_send(ctx, n);
 	}
 	PUT_PCK_RES1 (packet, DOS_TRUE);
 }
+
 static void	action_remove_notify(TrapContext *ctx, Unit *unit, dpacket *packet)
 {
 	uaecptr nr = GET_PCK_ARG1 (packet);
 	Notify *n;
 	int hash;
 
-	TRACE((_T("ACTION_REMOVE_NOTIFY\n")));
+	TRACE((_T("ACTION_REMOVE_NOTIFY NR=%08x\n"), nr));
 	for (hash = 0; hash < NOTIFY_HASH_SIZE; hash++) {
 		for (n = unit->notifyhash[hash]; n; n = n->next) {
 			if (n->notifyrequest == nr) {
 				//write_log (_T("NotifyRequest %08X freed\n"), n->notifyrequest);
 				xfree (n->fullname);
 				xfree (n->partname);
-				free_notify (unit, hash, n);
+				free_notify(ctx, unit, hash, n);
 				PUT_PCK_RES1 (packet, DOS_TRUE);
 				return;
 			}
@@ -4436,28 +4477,29 @@ int get_native_path(TrapContext *ctx, uae_u32 lock, TCHAR *out)
 #define REC_SHARED 2
 #define REC_SHARED_IMMED 3
 
-static struct lockrecord *new_record(key *k, uaecptr packet, uae_u64 pos, uae_u64 len, uae_u32 mode, uae_u32 timeout, uae_u32 msg)
+static struct lockrecord *new_record(key *k, uaecptr packet, uae_u64 pos, uae_u64 len, uae_u32 mode, uae_s32 timeout, uae_u32 msg)
 {
 	struct lockrecord *lr = xcalloc(struct lockrecord, 1);
 	if (lr) {
+		lr->uniq = ++uniq_counter;
 		lr->uniq_fh = k->uniq;
 		lr->uniq_aino = k->aino->uniq;
 		lr->packet = packet;
 		lr->pos = pos;
 		lr->len = len;
 		lr->mode = mode;
-		lr->timeout = (timeout * vblank_hz / 50) > 0x7fffffff ? 0x7fffffff : (uae_u32)(timeout * vblank_hz / 50);
+		lr->timeout = (timeout * vblank_hz / 50) > 0x7fffffff ? 0x7fffffff : (uae_s32)(timeout * vblank_hz / 50);
 		lr->msg = msg;
 	}
 	return lr;
 }
 
-static struct lockrecord *record_collides(Unit *unit, struct lockrecord *lrcheck)
+static bool record_collides(Unit *unit, struct lockrecord *lrcheck)
 {
 	bool exclusive = lrcheck->mode == REC_EXCLUSIVE || lrcheck->mode == REC_EXCLUSIVE_IMMED;
 	for (struct lockrecord *lr = unit->lockrecords; lr; lr = lr->next) {
 		// must point to same file but if also same file handle is used, collision is allowed.
-		if (lr->uniq_aino == lrcheck->uniq_aino && lr->uniq_fh != lrcheck->uniq_fh && !lr->replied && lr != lrcheck) {
+		if (lr->timeout == 0 && lr->uniq_aino == lrcheck->uniq_aino && lr->uniq_fh != lrcheck->uniq_fh && lr != lrcheck) {
 			bool exclusive2 = lr->mode == REC_EXCLUSIVE || lr->mode == REC_EXCLUSIVE_IMMED;
 			if (exclusive || exclusive2) {
 				uae_u64 a1 = lrcheck->pos;
@@ -4467,26 +4509,26 @@ static struct lockrecord *record_collides(Unit *unit, struct lockrecord *lrcheck
 				if (lrcheck->len && lr->len) {
 					bool hit = (a1 >= b1 && a1 < b2) || (a2 > b1 && a2 < b2) || (b1 >= a1 && b1 < a2) || (b2 > a1 && b2 < a2);
 					if (hit) {
-						return lr;
+						return true;
 					}
 				}
 			}
 		}
 	}
-	return NULL;
+	return false;
 }
 
 static void record_timeout(TrapContext *ctx, Unit *unit)
 {
 	bool replied = false;
 	for (struct lockrecord *lr = unit->lockrecords; lr; lr = lr->next) {
-		if (!lr->replied && lr->timeout) {
+		if (lr->timeout > 0) {
 			lr->timeout--;
 			if (lr->timeout == 0) {
 				TRACE_RECORD((_T("Queued record timed out %x (%x), %lld, %lld, %d, %d\n"),
 					lr->uniq_fh, lr->uniq_aino, lr->pos, lr->len, lr->mode, lr->timeout));
 				// mark packet as complete
-				lr->replied = true;
+				lr->timeout = -1;
 				PUT_PCK_DIRECT_RES1(lr->packet, DOS_FALSE, ctx);
 				PUT_PCK_DIRECT_RES2(lr->packet, ERROR_LOCK_TIMEOUT, ctx);
 				trap_put_long(ctx, lr->msg + 4, 0xfffffffe);
@@ -4499,23 +4541,45 @@ static void record_timeout(TrapContext *ctx, Unit *unit)
 	}
 }
 
-static void record_check_waiting(TrapContext *ctx, Unit *unit, struct lockrecord *lrfreed)
+static void record_wait_complete(TrapContext *ctx, Unit *unit, struct lockrecord *lr)
 {
+	TRACE_RECORD((_T("Queued record released %x (%x), %llu, %llu, %d, %d\n"),
+		lr->uniq_fh, lr->uniq_aino, lr->pos, lr->len, lr->mode, lr->timeout));
+	// mark packet as complete
+	lr->timeout = 0;
+	PUT_PCK_DIRECT_RES1(lr->packet, DOS_TRUE, ctx);
+	trap_put_long(ctx, lr->msg + 4, 0xfffffffe);
+}
+
+static void record_check_waiting(TrapContext *ctx, Unit *unit)
+{
+	bool completed = false;
 	// If another record is still waiting for same file but with different file handle
-	for (struct lockrecord *lr = unit->lockrecords; lr; lr = lr->next) {
-		if (!lr->replied && lr->timeout && lrfreed != lr && lr->uniq_aino == lrfreed->uniq_aino && lr->uniq_fh != lrfreed->uniq_fh) {
-			// if we get match, it means another record was waiting for this record to be freed, so we can now reply to it.
-			struct lockrecord *lr = record_collides(unit, lrfreed);
-			if (lr) {
-				TRACE_RECORD((_T("Queued record released %x (%x), %llu, %llu, %d, %d\n"),
-					lr->uniq_fh, lr->uniq_aino, lr->pos, lr->len, lr->mode, lr->timeout));
-				// mark packet as complete
-				lr->replied = true;
-				PUT_PCK_DIRECT_RES1(lr->packet, DOS_TRUE, ctx);
-				trap_put_long(ctx, lr->msg + 4, 0xfffffffe);
-				uae_Signal(get_long(unit->volume + 176 - 32), 1 << 13);
+	struct lockrecord *lr = NULL;
+	for (struct lockrecord *lrloop = unit->lockrecords; lrloop; lrloop = lrloop->next) {
+		if (lrloop->timeout > 0) {
+			if (!record_collides(unit, lrloop)) {
+				// oldest waiter wins
+				if (!lr || lrloop->uniq < lr->uniq) {
+					lr = lrloop;
+				}
 			}
 		}
+	}
+	if (lr) {
+		record_wait_complete(ctx, unit, lr);
+		// check if we have other shared waiting waiters that are also not colliding anymore.
+		if (lr->mode == REC_SHARED) {
+			for (struct lockrecord *lrloop = unit->lockrecords; lrloop; lrloop = lrloop->next) {
+				if (lrloop->timeout > 0 && lrloop->mode == REC_SHARED) {
+					if (!record_collides(unit, lrloop)) {
+						record_wait_complete(ctx, unit, lrloop);
+					}
+				}
+			}
+		}
+		// Signal Amiga side task to process completed packets.
+		uae_Signal(get_long(unit->volume + 176 - 32), 1 << 13);
 	}
 }
 
@@ -4566,6 +4630,8 @@ static int action_lock_record(TrapContext *ctx, Unit *unit, dpacket *packet, uae
 		}
 		TRACE_RECORD((_T("-> Collision, timeout=%d\n"), timeout));
 		noreply = true;
+	} else {
+		lr->timeout = 0;
 	}
 
 	if (unit->lockrecords) {
@@ -4604,10 +4670,10 @@ static void action_free_record(TrapContext *ctx, Unit *unit, dpacket *packet)
 				unit->lockrecords = lr->next;
 			}
 			// Another LockRecord() waiting for this record?
-			record_check_waiting(ctx, unit, lr);
+			record_check_waiting(ctx, unit);
 			xfree(lr);
 			PUT_PCK_RES1 (packet, DOS_TRUE);
-			TRACE_RECORD((_T("->OK\n")));
+			TRACE_RECORD((_T("-> OK\n")));
 			return;
 		}
 		prev = lr;
@@ -5013,27 +5079,6 @@ static uae_u32 exall_helper(TrapContext *ctx)
 		}
 	}
 	return 1;
-}
-
-static uae_u32 REGPARAM2 fsmisc_helper(TrapContext *ctx)
-{
-	int mode = trap_get_dreg(ctx, 0);
-
-	switch (mode)
-	{
-	case 0:
-	return exall_helper(ctx);
-	case 1:
-	return filesys_media_change_reply (0);
-	case 2:
-	return filesys_media_change_reply (1);
-	case 3:
-		uae_u32 t = getlocaltime ();
-		uae_u32 secs = (uae_u32)t - (8 * 365 + 2) * 24 * 60 * 60;
-		write_log("getlocaltime %u %u\n", t, secs);
-		return secs;
-	}
-	return 0;
 }
 
 static void action_examine_object(TrapContext *ctx, Unit *unit, dpacket *packet)
@@ -7000,6 +7045,8 @@ static int action_lock_record64(TrapContext *ctx, Unit *unit, dpacket *packet, u
 		}
 		TRACE_RECORD((_T("Collision, timeout=%d\n"), timeout));
 		noreply = true;
+	} else {
+		lr->timeout = 0;
 	}
 
 	if (unit->lockrecords) {
@@ -7037,7 +7084,7 @@ static void action_free_record64(TrapContext *ctx, Unit *unit, dpacket *packet)
 				unit->lockrecords = lr->next;
 			}
 			// Another LockRecord() waiting for this record?
-			record_check_waiting(ctx, unit, lr);
+			record_check_waiting(ctx, unit);
 			xfree (lr);
 			PUT_PCK_RES1 (packet, DOS_TRUE);
 			TRACE_RECORD((_T("-> OK\n")));
@@ -7097,6 +7144,9 @@ static uae_u32 REGPARAM2 exter_int_helper(TrapContext *ctx)
 		return 0;
 	} else if (n >= 30 && n <= 39) {
 		return filesys_shellexecute2_process(n, ctx);
+	} else if (n == 40) {
+		// TODO: host notification request
+		return 0;
 	}
 
 	if (n == 1) {
@@ -7185,7 +7235,7 @@ static uae_u32 REGPARAM2 exter_int_helper(TrapContext *ctx)
 				trap_set_areg(ctx, 1, read_comm_pipe_u32_blocking(&native2amiga_pending));
 				return 4;
 
-				case 4: /* NotifyHack() */
+				case 4: /* NotificationSend() */
 				trap_set_areg(ctx, 0, read_comm_pipe_u32_blocking(&native2amiga_pending));
 				trap_set_areg(ctx, 1, read_comm_pipe_u32_blocking(&native2amiga_pending));
 				return 5;
@@ -7216,6 +7266,10 @@ static uae_u32 REGPARAM2 exter_int_helper(TrapContext *ctx)
 					trap_set_areg(ctx, 0, read_comm_pipe_u32_blocking(&native2amiga_pending));
 					return 8;
 				}
+
+				case 8: /* NotificationRemove() */
+				trap_set_areg(ctx, 0, read_comm_pipe_u32_blocking(&native2amiga_pending));
+				return 9;
 
 				default:
 				write_log(_T("exter_int_helper: unknown native action %X\n"), cmd);
@@ -7627,6 +7681,7 @@ static void filesys_reset2 (void)
 	units = 0;
 	key_uniq = 0;
 	a_uniq = 0;
+	uniq_counter = 0;
 	free_mountinfo ();
 }
 
@@ -7807,11 +7862,10 @@ static uae_u32 REGPARAM2 filesys_doio(TrapContext *ctx)
 
 static uaecptr add_resident(TrapContext *ctx, uaecptr resaddr, uaecptr myres)
 {
-	uaecptr sysbase, reslist, prevjmp, resptr;
+	uaecptr reslist, prevjmp, resptr;
 
 	uae_s8 myrespri = trap_get_byte(ctx, myres + 13); // rt_Pri
 
-	sysbase = trap_get_long(ctx, 4);
 	prevjmp = 0;
 	reslist = trap_get_long(ctx, sysbase + 300); // ResModules
 	for (;;) {
@@ -7911,6 +7965,7 @@ static uae_u32 REGPARAM2 filesys_diagentry (TrapContext *ctx)
 	uae_u8 *baseaddr;
 
 	filesys_configdev = trap_get_areg(ctx, 3);
+	sysbase = trap_get_areg(ctx, 6);
 
 	if (currprefs.uaeboard > 1) {
 		baseaddr = uaeboard_bank.baseaddr;
@@ -9633,6 +9688,30 @@ void filesys_vsync (void)
 			}
 		}
 	}
+}
+
+static uae_u32 REGPARAM2 fsmisc_helper(TrapContext *ctx)
+{
+	int mode = trap_get_dreg(ctx, 0);
+
+	switch (mode)
+	{
+		case 0:
+		return exall_helper(ctx);
+		case 1:
+		return filesys_media_change_reply(0);
+		case 2:
+		return filesys_media_change_reply(1);
+		case 3:
+		{
+			uae_u32 t = getlocaltime();
+			uae_u32 secs = (uae_u32)t - (8 * 365 + 2) * 24 * 60 * 60;
+			return secs;
+		}
+		case 4: // check if notify is active
+		return check_notify(ctx);
+	}
+	return 0;
 }
 
 void filesys_cleanup(void)
